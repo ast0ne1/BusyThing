@@ -1,4 +1,5 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
+import { DeskThing } from '@deskthing/client';
 import { DEVICE_CLIENT } from '@deskthing/types';
 
 interface AppConfig {
@@ -29,16 +30,16 @@ const ASSET_URLS = {
     'phone': new URL('/icons/phone.png', import.meta.url).href,
   },
   sounds: {
-    'google-cal': new URL('/sounds/RE.mp3', import.meta.url).href,
-    'slack': new URL('/sounds/slack.mp3', import.meta.url).href,
-    'teams': new URL('/sounds/teams.mp3', import.meta.url).href,
-    'gchat': new URL('/sounds/gchat.mp3', import.meta.url).href,
-    'discord': new URL('/sounds/discord.mp3', import.meta.url).href,
-    'apple-mail': new URL('/sounds/applemail.mp3', import.meta.url).href,
-    'outlook': new URL('/sounds/outlook.mp3', import.meta.url).href,
-    'imessage': new URL('/sounds/imessage.mp3', import.meta.url).href,
-    'skype': new URL('/sounds/skype.mp3', import.meta.url).href,
-    'phone': new URL('/sounds/phone.mp3', import.meta.url).href,
+    'google-cal': 'RE.mp3',
+    'slack': 'slack.mp3',
+    'teams': 'teams.mp3',
+    'gchat': 'gchat.mp3',
+    'discord': 'discord.mp3',
+    'apple-mail': 'applemail.mp3',
+    'outlook': 'outlook.mp3',
+    'imessage': 'imessage.mp3',
+    'skype': 'skype.mp3',
+    'phone': 'phone.mp3',
   }
 };
 
@@ -66,9 +67,6 @@ const App: React.FC = () => {
   const [visualFeedback, setVisualFeedback] = useState(true);
   const [defaultInterval, setDefaultInterval] = useState(4000);
   const [defaultAppVolume, setDefaultAppVolume] = useState(0.7);
-  
-  const audioRefs = useRef<{ [key: string]: HTMLAudioElement }>({});
-  const intervalRefs = useRef<{ [key: string]: NodeJS.Timeout }>({});
 
   // Memoize categories to prevent unnecessary re-renders
   const categories = useMemo(() => [
@@ -82,40 +80,37 @@ const App: React.FC = () => {
     ? apps 
     : apps.filter(app => app.category === selectedCategory);
 
-  // Initialize audio elements - only run once on mount
+  // Listen for status updates from server
   useEffect(() => {
-    apps.forEach(app => {
-      const audio = new Audio(app.sound);
-      audio.volume = app.volume * globalVolume;
-      audio.preload = 'auto'; // Preload audio
-      audioRefs.current[app.id] = audio;
+    console.log('[BusyThing] Setting up server listeners');
+    
+    // Listen for individual sound status updates
+    const removeSoundStatusListener = DeskThing.on('sound_status', (data: any) => {
+      console.log('[BusyThing] Received sound_status from server:', data);
+      if (data.payload) {
+        const { appId, playing } = data.payload;
+        console.log(`[BusyThing] Server reports ${appId} is ${playing ? 'playing' : 'stopped'}`);
+        
+        // Update app state to reflect server status
+        setApps(prev => prev.map(app => 
+          app.id === appId ? { ...app, active: playing } : app
+        ));
+      }
+    });
+
+    // Listen for all stopped notification
+    const removeAllStoppedListener = DeskThing.on('all_stopped', (data: any) => {
+      console.log('[BusyThing] Received all_stopped from server');
+      setIsRunning(false);
+      setApps(prev => prev.map(app => ({ ...app, active: false })));
     });
 
     return () => {
-      // Cleanup audio elements
-      Object.values(audioRefs.current).forEach(audio => {
-        audio.pause();
-        audio.src = '';
-      });
+      console.log('[BusyThing] Cleaning up server listeners');
+      removeSoundStatusListener();
+      removeAllStoppedListener();
     };
-  }, []); // Empty dependency array - only run once on mount
-
-  useEffect(() => {
-    // Update all audio volumes when global volume changes
-    Object.values(audioRefs.current).forEach(audio => {
-      audio.volume = globalVolume;
-    });
-  }, [globalVolume]);
-
-  // Update individual app volumes when they change
-  useEffect(() => {
-    apps.forEach(app => {
-      const audio = audioRefs.current[app.id];
-      if (audio) {
-        audio.volume = app.volume * globalVolume;
-      }
-    });
-  }, [apps, globalVolume]);
+  }, []);
 
   // Robust settings handling (like ActionThing)
   useEffect(() => {
@@ -294,227 +289,229 @@ const App: React.FC = () => {
     }
   };
 
-  // Apply default settings to apps when they are first created or when defaults change
-  // This ensures new apps get the current default values
-  const applyDefaultsToApps = () => {
-    setApps(prev => prev.map(app => ({
-      ...app,
-      interval: defaultInterval,
-      volume: defaultAppVolume
-    })));
-  };
-
+  // Toggle app on/off
   const toggleApp = (appId: string) => {
-    setApps(prev => prev.map(app => {
-      if (app.id === appId) {
-        const newActive = !app.active;
-        // If activating the app, start it immediately with forceActive
-        if (newActive) {
-          startApp(appId, true); // Force start even before state update
-        } else {
-          // If deactivating the app, stop it
-          stopApp(appId);
+    const app = apps.find(a => a.id === appId);
+    if (!app) return;
+
+    const newActive = !app.active;
+    
+    console.log(`[BusyThing] Toggling ${appId} to ${newActive ? 'active' : 'inactive'}`);
+
+    if (newActive) {
+      // Send play request to server
+      console.log(`[BusyThing] Sending play_sound request for ${appId}`);
+      DeskThing.send({
+        type: 'data',
+        payload: {
+          request: 'play_sound',
+          appId: app.id,
+          soundFile: app.sound,
+          interval: app.interval,
+          volume: app.volume * globalVolume
         }
-        return { ...app, active: newActive };
-      }
-      return app;
-    }));
+      });
+    } else {
+      // Send stop request to server
+      console.log(`[BusyThing] Sending stop_sound request for ${appId}`);
+      DeskThing.send({
+        type: 'data',
+        payload: {
+          request: 'stop_sound',
+          appId: app.id
+        }
+      });
+    }
+
+    // Update local state optimistically
+    setApps(prev => prev.map(a => 
+      a.id === appId ? { ...a, active: newActive } : a
+    ));
   };
 
+  // Start all active apps
   const startAll = () => {
+    if (!soundEnabled) {
+      console.warn('[BusyThing] Cannot start - sounds are disabled');
+      return;
+    }
+
+    console.log('[BusyThing] Starting all active apps');
     setIsRunning(true);
+    
     apps.forEach(app => {
       if (app.active) {
-        startApp(app.id);
+        console.log(`[BusyThing] Sending play_sound request for ${app.id}`);
+        DeskThing.send({
+          type: 'data',
+          payload: {
+            request: 'play_sound',
+            appId: app.id,
+            soundFile: app.sound,
+            interval: app.interval,
+            volume: app.volume * globalVolume
+          }
+        });
       }
     });
-    console.log('Started all active apps');
   };
 
+  // Stop all sounds
   const stopAll = () => {
+    console.log('[BusyThing] Stopping all sounds');
     setIsRunning(false);
-    Object.values(intervalRefs.current).forEach(interval => {
-      clearInterval(interval);
-    });
-    intervalRefs.current = {};
-    console.log('Stopped all apps');
-  };
-
-  const startApp = (appId: string, forceActive = false) => {
-    const app = apps.find(a => a.id === appId);
-    if (!app || (!app.active && !forceActive)) return;
-
-    // Don't start if sounds are disabled globally
-    if (!soundEnabled) return;
-
-    const audio = audioRefs.current[appId];
-    if (!audio) return;
-
-    // Clear existing interval
-    if (intervalRefs.current[appId]) {
-      clearInterval(intervalRefs.current[appId]);
-    }
-
-    // Start new interval
-    intervalRefs.current[appId] = setInterval(() => {
-      // Check if sounds are still enabled
-      if (!soundEnabled) return;
-      
-      // Ensure audio is loaded
-      if (audio.readyState === 0) {
-        audio.load();
+    
+    // Send stop all request to server
+    DeskThing.send({
+      type: 'data',
+      payload: {
+        request: 'stop_all'
       }
-      audio.currentTime = 0;
-      audio.play().then(() => {
-        console.log(`Playing ${app.name} audio`);
-      }).catch(err => {
-        console.error(`Failed to play ${app.name}:`, err);
-      });
-    }, app.interval);
+    });
+
+    // Update local state
+    setApps(prev => prev.map(app => ({ ...app, active: false })));
   };
 
-  const stopApp = (appId: string) => {
-    if (intervalRefs.current[appId]) {
-      clearInterval(intervalRefs.current[appId]);
-      delete intervalRefs.current[appId];
-    }
-  };
-
+  // Update app interval
   const updateAppInterval = (appId: string, interval: number) => {
+    console.log(`[BusyThing] Updating ${appId} interval to ${interval}ms`);
+    
     setApps(prev => prev.map(app => 
       app.id === appId ? { ...app, interval } : app
     ));
     
-    // Restart app if it's currently running
-    if (intervalRefs.current[appId]) {
-      stopApp(appId);
-      startApp(appId);
+    // If app is currently playing, restart it with new interval
+    const app = apps.find(a => a.id === appId);
+    if (app && app.active) {
+      console.log(`[BusyThing] App is active, restarting with new interval`);
+      // Stop then restart with new settings
+      DeskThing.send({
+        type: 'data',
+        payload: {
+          request: 'stop_sound',
+          appId
+        }
+      });
+      
+      setTimeout(() => {
+        DeskThing.send({
+          type: 'data',
+          payload: {
+            request: 'play_sound',
+            appId,
+            soundFile: app.sound,
+            interval,
+            volume: app.volume * globalVolume
+          }
+        });
+      }, 100);
     }
   };
 
+  // Update app volume
   const updateAppVolume = (appId: string, volume: number) => {
+    console.log(`[BusyThing] Updating ${appId} volume to ${volume}`);
+    
     setApps(prev => prev.map(app => 
       app.id === appId ? { ...app, volume } : app
     ));
     
-    const audio = audioRefs.current[appId];
-    if (audio) {
-      audio.volume = volume * globalVolume;
-    }
-  };
-
-  // Test audio function to help debug autoplay issues
-  const testAudio = (appId: string) => {
-    const audio = audioRefs.current[appId];
-    if (audio) {
-      // Initialize audio context on first user interaction
-      if (audio.readyState === 0) {
-        audio.load();
-      }
-      audio.currentTime = 0;
-      audio.play().then(() => {
-        console.log(`Audio test successful for ${appId}`);
-      }).catch(err => {
-        console.error(`Audio test failed for ${appId}:`, err);
+    // If app is currently playing, restart it with new volume
+    const app = apps.find(a => a.id === appId);
+    if (app && app.active) {
+      console.log(`[BusyThing] App is active, restarting with new volume`);
+      DeskThing.send({
+        type: 'data',
+        payload: {
+          request: 'stop_sound',
+          appId
+        }
       });
+      
+      setTimeout(() => {
+        DeskThing.send({
+          type: 'data',
+          payload: {
+            request: 'play_sound',
+            appId,
+            soundFile: app.sound,
+            interval: app.interval,
+            volume: volume * globalVolume
+          }
+        });
+      }, 100);
     }
   };
 
-// Global click handler for panel toggles and click-outside-to-close
-useEffect(() => {
-  const handleClick = (event: MouseEvent) => {
-    const target = event.target as HTMLElement;
-    
-    console.log('BusyThing: Global click detected on:', target.tagName, target.className, target);
-    
-    // If clicking inside a panel, don't close it
-    if (target.closest('.panel-container')) {
-      console.log('BusyThing: Click inside panel, not closing');
-      return;
-    }
-    
-    // If clicking on interactive elements, don't toggle panels
-    if (target.tagName === 'BUTTON' || 
-        target.closest('button') || 
-        target.closest('input') || 
-        target.closest('select') ||
-        target.closest('[class*="grid"]') || // Don't trigger on grid content
-        target.closest('[class*="bg-white/10"]')) { // Don't trigger on app tiles
-      console.log('BusyThing: Click on interactive element detected, not toggling panel');
-      return;
-    }
-    
-    const clientX = event.clientX;
-    const screenWidth = window.innerWidth;
-    const edgeThreshold = 20; // Only trigger within 20px of screen edges
-    
-    const isLeftEdge = clientX < edgeThreshold;
-    const isRightEdge = clientX > screenWidth - edgeThreshold;
-    
-    // If panels are open and clicking outside, close them
-    if (showLeftPanel || showRightPanel) {
-      console.log('BusyThing: Click outside panels, closing them');
-      setShowLeftPanel(false);
-      setShowRightPanel(false);
-      return;
-    }
-    
-    // If panels are closed and clicking on edges, open them
-    if (isRightEdge) {
-      console.log('BusyThing: Right edge click detected, opening right panel');
-      setShowRightPanel(true);
-    } else if (isLeftEdge) {
-      console.log('BusyThing: Left edge click detected, opening left panel');
-      setShowLeftPanel(true);
-    }
+  // Test audio function
+  const testAudio = (appId: string) => {
+    const app = apps.find(a => a.id === appId);
+    if (!app) return;
+
+    console.log(`[BusyThing] Testing audio for ${appId}`);
+    DeskThing.send({
+      type: 'data',
+      payload: {
+        request: 'test_sound',
+        soundFile: app.sound,
+        volume: app.volume * globalVolume
+      }
+    });
   };
 
-  const handleKeyDown = (event: KeyboardEvent) => {
-    if (event.key === 'Escape') {
-      setShowLeftPanel(false);
-      setShowRightPanel(false);
-    }
-  };
+  // Simplified click handler - only for closing panels when clicking outside
+  useEffect(() => {
+    const handleClick = (event: MouseEvent) => {
+      const target = event.target as HTMLElement;
+      
+      // If clicking inside a panel or on edge zones, don't do anything
+      if (target.closest('.panel-container') || 
+          target.closest('.edge-trigger-zone')) {
+        return;
+      }
+      
+      // Close panels if clicking outside
+      if (showLeftPanel || showRightPanel) {
+        console.log('BusyThing: Click outside panels, closing them');
+        setShowLeftPanel(false);
+        setShowRightPanel(false);
+      }
+    };
 
-  window.addEventListener('click', handleClick);
-  document.addEventListener('keydown', handleKeyDown);
-  
-  return () => {
-    window.removeEventListener('click', handleClick);
-    document.removeEventListener('keydown', handleKeyDown);
-  };
-}, [showLeftPanel, showRightPanel]);
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setShowLeftPanel(false);
+        setShowRightPanel(false);
+      }
+    };
 
-
-
-
-
-
-
-
-
-
-
-
-
+    window.addEventListener('click', handleClick);
+    document.addEventListener('keydown', handleKeyDown);
+    
+    return () => {
+      window.removeEventListener('click', handleClick);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [showLeftPanel, showRightPanel]);
 
   return (
-    <div className="w-screen h-screen relative overflow-y-auto" style={{ backgroundColor }}>
+    <div className="w-screen h-screen relative overflow-hidden flex flex-col" style={{ backgroundColor }}>
       {/* Main Content - App Cards Grid */}
-      <div className="w-full h-full relative">
+      <div className="flex-1 flex flex-col overflow-hidden">
         {/* Header */}
-        <div className="text-center py-4 px-4 sm:px-6">
-          <h1 className="text-xl sm:text-2xl lg:text-3xl font-bold mb-1 text-white">BusyThing</h1>
-          <p className="text-xs sm:text-sm opacity-90 text-white px-2">Feign importance with repeating app sounds!</p>
+        <div className="text-center py-2 px-4 flex-shrink-0">
+          <h1 className="text-lg sm:text-xl lg:text-2xl font-bold mb-0.5 text-white">BusyThing</h1>
+          <p className="text-xs opacity-90 text-white">Feign importance with repeating app sounds!</p>
         </div>
 
         {/* Category Filters */}
-        <div className="flex justify-center gap-2 sm:gap-3 px-2 sm:px-4 mb-4 sm:mb-6 overflow-x-auto">
+        <div className="flex justify-center gap-2 px-2 mb-2 flex-shrink-0 overflow-x-auto">
           {categories.map(category => (
             <button
               key={category.id}
               onClick={() => setSelectedCategory(category.id)}
-              className={`px-3 sm:px-4 py-2 sm:py-3 rounded-full text-xs sm:text-sm font-medium whitespace-nowrap transition-colors min-h-[40px] sm:min-h-[44px] min-w-[40px] sm:min-w-[44px] flex items-center justify-center ${
+              className={`px-3 py-1.5 rounded-full text-xs font-medium whitespace-nowrap transition-colors ${
                 selectedCategory === category.id
                   ? 'bg-blue-500 text-white'
                   : 'bg-white/20 text-white border border-white/30 hover:bg-white/30'
@@ -525,32 +522,34 @@ useEffect(() => {
           ))}
         </div>
 
-        {/* App Cards Grid */}
-        <div className="flex justify-center px-4 pb-20">
-          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-3 max-w-7xl w-full">
-            {filteredApps.map(app => (
-              <div 
-                key={app.id} 
-                className={`bg-white/10 rounded-lg p-3 backdrop-blur-sm min-h-[120px] flex flex-col cursor-pointer transition-all duration-200 hover:bg-white/20 ${
-                  app.active && visualFeedback ? 'ring-2 ring-blue-400 bg-blue-500/20' : ''
-                }`}
-                onClick={() => toggleApp(app.id)}
-              >
-                <div className="flex flex-col items-center space-y-2 flex-1">
-                  <img src={app.icon} alt={app.name} className="w-12 h-12 sm:w-10 sm:h-10" />
-                  <span className="text-xs font-medium text-center text-white leading-tight">{app.name}</span>
-                  <div className="flex items-center gap-2 mt-auto">
-                    <div className={`w-3 h-3 rounded-full ${app.active ? 'bg-green-400' : 'bg-gray-500'}`}></div>
-                    <span className="text-xs text-white">{app.active ? 'Active' : 'Inactive'}</span>
+        {/* App Cards Grid - scrollable */}
+        <div className="flex-1 overflow-y-auto px-2 pb-2">
+          <div className="flex justify-center">
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-2 max-w-7xl w-full">
+              {filteredApps.map(app => (
+                <div 
+                  key={app.id} 
+                  className={`bg-white/10 rounded-lg p-2 backdrop-blur-sm flex flex-col cursor-pointer transition-all duration-200 hover:bg-white/20 ${
+                    app.active && visualFeedback ? 'ring-2 ring-blue-400 bg-blue-500/20' : ''
+                  }`}
+                  onClick={() => toggleApp(app.id)}
+                >
+                  <div className="flex flex-col items-center space-y-1 flex-1">
+                    <img src={app.icon} alt={app.name} className="w-10 h-10 sm:w-12 sm:h-12" />
+                    <span className="text-xs font-medium text-center text-white leading-tight">{app.name}</span>
+                    <div className="flex items-center gap-1.5 mt-auto">
+                      <div className={`w-2 h-2 rounded-full ${app.active ? 'bg-green-400' : 'bg-gray-500'}`}></div>
+                      <span className="text-xs text-white">{app.active ? 'Active' : 'Inactive'}</span>
+                    </div>
                   </div>
                 </div>
-              </div>
-            ))}
+              ))}
+            </div>
           </div>
         </div>
 
         {/* Status Bar */}
-        <div className="fixed bottom-0 left-0 right-0 bg-black/50 backdrop-blur-sm px-2 py-1">
+        <div className="bg-black/50 backdrop-blur-sm px-2 py-1 flex-shrink-0">
           <div className="text-center text-xs opacity-75 text-white">
             {isRunning ? (
               <span className="text-green-400">● Running {apps.filter(app => app.active).length} apps</span>
@@ -561,40 +560,71 @@ useEffect(() => {
         </div>
       </div>
 
-      {/* Panel Toggle Areas - Simple mobile-style dots */}
-      <div className="absolute inset-0 pointer-events-none">
-        {/* Left side dot indicator */}
-        <div className="absolute left-0 top-0 w-4 h-full pointer-events-none">
-          <div className="absolute left-2 top-1/2 transform -translate-y-1/2 opacity-30 hover:opacity-60 transition-opacity">
-            <div className="w-2 h-2 bg-white rounded-full"></div>
+      {/* Edge Trigger Zones - Clickable areas to open panels */}
+      {!showLeftPanel && (
+        <div 
+          className="edge-trigger-zone fixed left-0 top-0 w-12 h-full z-40 cursor-pointer"
+          onClick={() => {
+            console.log('BusyThing: Left edge zone clicked, opening left panel');
+            setShowLeftPanel(true);
+          }}
+        >
+          <div className="h-full flex items-center justify-start pl-1">
+            <div className="flex flex-col gap-1.5 opacity-50 hover:opacity-80 transition-opacity">
+              <div className="w-1 h-10 bg-white rounded-full"></div>
+              <div className="w-1 h-10 bg-white rounded-full"></div>
+              <div className="w-1 h-10 bg-white rounded-full"></div>
+            </div>
           </div>
         </div>
+      )}
 
-        {/* Right side dot indicator */}
-        <div className="absolute right-0 top-0 w-4 h-full pointer-events-none">
-          <div className="absolute right-2 top-1/2 transform -translate-y-1/2 opacity-30 hover:opacity-60 transition-opacity">
-            <div className="w-2 h-2 bg-white rounded-full"></div>
+      {!showRightPanel && (
+        <div 
+          className="edge-trigger-zone fixed right-0 top-0 w-12 h-full z-40 cursor-pointer"
+          onClick={() => {
+            console.log('BusyThing: Right edge zone clicked, opening right panel');
+            setShowRightPanel(true);
+          }}
+        >
+          <div className="h-full flex items-center justify-end pr-1">
+            <div className="flex flex-col gap-1.5 opacity-50 hover:opacity-80 transition-opacity">
+              <div className="w-1 h-10 bg-white rounded-full"></div>
+              <div className="w-1 h-10 bg-white rounded-full"></div>
+              <div className="w-1 h-10 bg-white rounded-full"></div>
+            </div>
           </div>
         </div>
-      </div>
+      )}
 
       {/* Left Panel - Controls */}
       <div className={`${showLeftPanel ? 'panel' : ''} left-panel`}>
-        <div className={`panel-container fixed left-0 top-0 h-full w-full sm:w-96 bg-gray-900 text-white shadow-lg z-50 transform transition-transform duration-300 ease-in-out ${
+        {/* Floating Close Button - positioned outside panel edge */}
+        {showLeftPanel && (
+          <button
+            onClick={() => setShowLeftPanel(false)}
+            className="fixed left-[calc(100%-3rem)] sm:left-[calc(20rem+1rem)] top-1/2 -translate-y-1/2 w-12 h-12 rounded-full bg-gray-800 hover:bg-gray-700 text-white shadow-lg z-[60] flex items-center justify-center transition-all hover:scale-110 border-2 border-white/20"
+            style={{ marginLeft: '0.5rem' }}
+          >
+            <span className="text-2xl font-light">×</span>
+          </button>
+        )}
+        
+        <div className={`panel-container fixed left-0 top-0 h-full w-full sm:w-80 bg-gray-900 text-white shadow-lg z-50 transform transition-transform duration-300 ease-in-out ${
           showLeftPanel ? 'translate-x-0' : '-translate-x-full'
         }`}>
-          <div className="panel-content p-3 sm:p-6 h-full overflow-y-auto">
+          <div className="panel-content p-4 h-full overflow-y-auto">
             {/* Header */}
-            <div className="flex justify-between items-center mb-4 sm:mb-6 sticky top-0 bg-gray-900 pb-2">
-              <h2 className="text-xl sm:text-2xl font-bold">Controls</h2>
+            <div className="flex justify-between items-center mb-4 sticky top-0 bg-gray-900 pb-2 z-10">
+              <h2 className="text-xl font-bold">Controls</h2>
             </div>
 
             {/* Start/Stop Controls */}
-            <div className="space-y-3 mb-6">
+            <div className="space-y-2 mb-4">
               <button
                 onClick={startAll}
                 disabled={isRunning || !apps.some(app => app.active)}
-                className="w-full bg-green-500 hover:bg-green-600 disabled:bg-gray-500 disabled:cursor-not-allowed text-white py-3 px-4 rounded-md text-sm font-medium transition-colors flex items-center justify-center gap-2"
+                className="w-full bg-green-500 hover:bg-green-600 disabled:bg-gray-500 disabled:cursor-not-allowed text-white py-2.5 px-4 rounded-md text-sm font-medium transition-colors flex items-center justify-center gap-2"
               >
                 <span className="text-lg">🚀</span>
                 Start All
@@ -602,7 +632,7 @@ useEffect(() => {
               <button
                 onClick={stopAll}
                 disabled={!isRunning}
-                className="w-full bg-red-500 hover:bg-red-600 disabled:bg-gray-500 disabled:cursor-not-allowed text-white py-3 px-4 rounded-md text-sm font-medium transition-colors flex items-center justify-center gap-2"
+                className="w-full bg-red-500 hover:bg-red-600 disabled:bg-gray-500 disabled:cursor-not-allowed text-white py-2.5 px-4 rounded-md text-sm font-medium transition-colors flex items-center justify-center gap-2"
               >
                 <span className="text-lg">⏹️</span>
                 Stop All
@@ -638,20 +668,31 @@ useEffect(() => {
 
       {/* Right Panel - Settings */}
       <div className={`${showRightPanel ? 'panel' : ''} right-panel`}>
-        <div className={`panel-container fixed right-0 top-0 h-full w-full sm:w-96 bg-gray-900 text-white shadow-lg z-50 transform transition-transform duration-300 ease-in-out ${
+        {/* Floating Close Button - positioned outside panel edge */}
+        {showRightPanel && (
+          <button
+            onClick={() => setShowRightPanel(false)}
+            className="fixed right-[calc(100%-3rem)] sm:right-[calc(20rem+1rem)] top-1/2 -translate-y-1/2 w-12 h-12 rounded-full bg-gray-800 hover:bg-gray-700 text-white shadow-lg z-[60] flex items-center justify-center transition-all hover:scale-110 border-2 border-white/20"
+            style={{ marginRight: '0.5rem' }}
+          >
+            <span className="text-2xl font-light">×</span>
+          </button>
+        )}
+        
+        <div className={`panel-container fixed right-0 top-0 h-full w-full sm:w-80 bg-gray-900 text-white shadow-lg z-50 transform transition-transform duration-300 ease-in-out ${
           showRightPanel ? 'translate-x-0' : 'translate-x-full'
         }`}>
-          <div className="panel-content p-3 sm:p-6 h-full overflow-y-auto">
+          <div className="panel-content p-4 h-full overflow-y-auto">
             {/* Header */}
-            <div className="flex justify-between items-center mb-4 sm:mb-6 sticky top-0 bg-gray-900 pb-2">
-              <h2 className="text-xl sm:text-2xl font-bold">Settings</h2>
+            <div className="flex justify-between items-center mb-4 sticky top-0 bg-gray-900 pb-2 z-10">
+              <h2 className="text-xl font-bold">Settings</h2>
             </div>
 
             {/* Global Settings */}
-            <div className="space-y-4 mb-6">
+            <div className="space-y-3 mb-4">
               <h3 className="text-sm font-semibold">Global Settings</h3>
               <div>
-                <label className="text-xs block mb-2">Master Volume</label>
+                <label className="text-xs block mb-1">Master Volume</label>
                 <input
                   type="range"
                   min="0"
@@ -664,7 +705,7 @@ useEffect(() => {
                 <span className="text-xs opacity-75">{Math.round(globalVolume * 100)}%</span>
               </div>
               <div>
-                <label className="text-xs block mb-2">Default Sound Interval (ms)</label>
+                <label className="text-xs block mb-1">Default Sound Interval (ms)</label>
                 <input
                   type="range"
                   min="1000"
@@ -677,7 +718,7 @@ useEffect(() => {
                 <span className="text-xs opacity-75">{defaultInterval}ms</span>
               </div>
               <div>
-                <label className="text-xs block mb-2">Default App Volume</label>
+                <label className="text-xs block mb-1">Default App Volume</label>
                 <input
                   type="range"
                   min="0"
@@ -690,13 +731,13 @@ useEffect(() => {
                 <span className="text-xs opacity-75">{Math.round(defaultAppVolume * 100)}%</span>
               </div>
               <div>
-                <label className="text-xs block mb-2">Background Color</label>
+                <label className="text-xs block mb-1">Background Color</label>
                 <div className="flex items-center gap-2 mb-2">
                   <input
                     type="color"
                     value={backgroundColor}
                     onChange={(e) => handleSettingChange('backgroundColor', e.target.value)}
-                    className="w-12 h-8 rounded border border-gray-600 cursor-pointer"
+                    className="w-10 h-7 rounded border border-gray-600 cursor-pointer"
                   />
                   <span className="text-xs opacity-75">{backgroundColor}</span>
                 </div>
@@ -742,15 +783,15 @@ useEffect(() => {
             </div>
 
             {/* App Settings */}
-            <div className="space-y-4">
+            <div className="space-y-3">
               <h3 className="text-sm font-semibold">App Settings</h3>
               {filteredApps.map(app => (
-                <div key={app.id} className="p-3 bg-gray-800 rounded-md">
-                  <div className="flex items-center gap-2 mb-3">
-                    <img src={app.icon} alt={app.name} className="w-6 h-6" />
+                <div key={app.id} className="p-2.5 bg-gray-800 rounded-md">
+                  <div className="flex items-center gap-2 mb-2">
+                    <img src={app.icon} alt={app.name} className="w-5 h-5" />
                     <span className="text-xs font-medium">{app.name}</span>
                   </div>
-                  <div className="space-y-3">
+                  <div className="space-y-2">
                     <div>
                       <label className="text-xs block mb-1">Interval (ms)</label>
                       <input
